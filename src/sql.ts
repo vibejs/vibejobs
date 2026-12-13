@@ -28,13 +28,16 @@ const INSERT = `INSERT INTO vibe_jobs
 
 const SELECT_KEY = `SELECT * FROM vibe_jobs WHERE idempotency_key = $1`;
 
+// SKIP LOCKED lets concurrent workers pass over a row another worker is claiming, and the outer
+// status check stops a second worker from claiming a row that was claimed after its subquery ran.
 const CLAIM = `UPDATE vibe_jobs
   SET status = 'running', attempts = attempts + 1
-  WHERE id = (
+  WHERE status = 'pending' AND id = (
     SELECT id FROM vibe_jobs
     WHERE status = 'pending' AND run_at <= $1
     ORDER BY run_at, id
     LIMIT 1
+    FOR UPDATE SKIP LOCKED
   )
   RETURNING *`;
 
