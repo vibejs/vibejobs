@@ -2,6 +2,8 @@
 
 **Background jobs for vibe.js. Memory and SQL drivers, retries, and cron.**
 
+> **Experimental.** For now this library only gets security fixes, fixes for data loss, and support for new vibe.js versions.
+
 The package name is `@usevibejs/jobs`.
 
 ## Install
