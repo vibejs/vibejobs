@@ -167,7 +167,9 @@ describe("Jobs", () => {
     );
     const defaults = new Jobs({ driver: memoryDriver() });
     await defaults.enqueue("send", { ok: true });
-    expect(new JobsError(JOBS_HANDLER_MISSING, "x").name).toBe("JobsError");
+    expect(String(new JobsError(JOBS_HANDLER_MISSING, "x"))).toBe(
+      "JobsError: [JOBS_HANDLER_MISSING] x",
+    );
     expect(() => new Jobs({ driver: undefined as never })).toThrow(
       expect.objectContaining({ code: JOBS_INVALID }),
     );
@@ -231,7 +233,7 @@ describe("Jobs", () => {
     await runner.tick();
     const missing = expect.objectContaining({
       code: JOBS_HANDLER_MISSING,
-      message: 'Job "sned" has no handler.',
+      message: '[JOBS_HANDLER_MISSING] Job "sned" has no handler.',
     });
     expect(errors).toEqual([missing, missing]);
   });

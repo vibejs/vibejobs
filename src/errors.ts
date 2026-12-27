@@ -12,7 +12,7 @@ export class JobsError extends Error {
   readonly code: string;
 
   constructor(code: string, message: string, options?: { cause?: unknown }) {
-    super(message, options);
+    super(`[${code}] ${message}`, options);
     this.code = code;
   }
 }
