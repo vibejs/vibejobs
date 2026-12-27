@@ -1,7 +1,7 @@
 {
   "name": "@usevibejs/jobs",
   "version": "0.1.0",
-  "description": "Background jobs for vibe.js. Memory and SQL drivers, retries, and cron.",
+  "description": "Background jobs for vibe.js. Memory and SQL drivers, retries, and cron. Experimental.",
   "keywords": [
     "typescript",
     "vibejs"
