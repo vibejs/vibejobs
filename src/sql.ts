@@ -56,11 +56,14 @@ export function sqlDriver(query: QueryFn): JobDriver {
     await query(claim, [null, null]);
   }
 
+  /** Servers that start together can create the same thing at once. The one that fails finds it. */
+  const create = (statement: string) => query(statement).catch(() => query(statement));
+
   async function setup(): Promise<void> {
     if (ready === undefined) {
       ready = (async () => {
-        await query(TABLE);
-        await query(INDEX);
+        await create(TABLE);
+        await create(INDEX);
         // SKIP LOCKED lets workers pass over a row that another worker is claiming. SQLite does not
         // know it and does not need it, because it runs one writing statement at a time.
         await tryClaim("FOR UPDATE SKIP LOCKED").catch(() => tryClaim(""));
