@@ -5,7 +5,7 @@ import {
   token,
   type DynamicModule,
   type OnApplicationBootstrap,
-  type OnApplicationShutdown,
+  type OnModuleDestroy,
   type Token,
 } from "@usevibejs/server";
 import { Jobs, type JobsOptions } from "./jobs.ts";
@@ -13,17 +13,17 @@ import { Jobs, type JobsOptions } from "./jobs.ts";
 /** Inject this to enqueue work and register handlers. */
 export const JOBS: Token<Jobs> = token<Jobs>("JOBS");
 
-class JobsRunner implements OnApplicationBootstrap, OnApplicationShutdown {
+class JobsRunner implements OnApplicationBootstrap, OnModuleDestroy {
   private readonly jobs = inject(JOBS);
-  private stop = (): void => {};
+  private stop!: () => Promise<void>;
 
-  onApplicationBootstrap(): void {
-    this.stop();
-    this.stop = this.jobs.start();
+  async onApplicationBootstrap(): Promise<void> {
+    this.stop = await this.jobs.start();
   }
 
-  onApplicationShutdown(): void {
-    this.stop();
+  /** Runs before any `onApplicationShutdown`, where modules close what a running job still uses. */
+  async onModuleDestroy(): Promise<void> {
+    await this.stop();
   }
 }
 

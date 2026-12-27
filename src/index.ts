@@ -6,6 +6,7 @@ export {
   JOBS_INVALID_CRON,
   JOBS_INVALID_PAYLOAD,
   JOBS_QUERY_FAILED,
+  JOBS_WORKER_LOST,
   JobsError,
 } from "./errors.ts";
 export { Jobs, type JobsOptions } from "./jobs.ts";

@@ -28,6 +28,25 @@ sqlDriver(async (statement, params = []) => {
 });
 ```
 
+The SQL driver works with PostgreSQL and SQLite. SQLite writes the parameter `$1` as `?1`:
+
+```ts
+sqlDriver(async (statement, params = []) =>
+  database.prepare(statement.replaceAll("$", "?")).all(...(params as SQLInputValue[])),
+);
+```
+
+The driver creates its table and tries a claim when the server starts. The server does not start when the database cannot do this.
+
+## When a job runs again
+
+- A job can run more than once, so a handler must be safe to repeat. Set `maxAttempts: 1` for a job that must never run twice.
+- When the server shuts down, it waits for the running job and starts no other.
+- A worker holds a running job for one minute at a time. When its process dies, another worker takes the job after that minute, and the lost run counts as an attempt. The clocks of the servers must agree to a few seconds.
+- `onError` gets the error of every failed attempt, also when a job has no handler. Without `onError`, the errors go to `console.error`. After the last attempt the job stays in storage with the status `dead`.
+- An idempotency key belongs to one job name. Two names can use the same key.
+- A schedule enqueues one job for each minute that matches, however many servers have it. Minutes that a server could not check, because the database was down or the process was blocked, give one job afterwards. Minutes when no server runs are not made up.
+
 ## Error codes
 
 See [docs/errors.md](docs/errors.md).

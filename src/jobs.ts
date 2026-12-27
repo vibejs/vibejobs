@@ -1,8 +1,14 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { Clock } from "./clock.ts";
 import { systemClock } from "./clock.ts";
 import { cronMatches, parseCron } from "./cron.ts";
-import { JOBS_HANDLER_MISSING, JOBS_INVALID, JOBS_INVALID_PAYLOAD, JobsError } from "./errors.ts";
+import {
+  JOBS_HANDLER_MISSING,
+  JOBS_INVALID,
+  JOBS_INVALID_PAYLOAD,
+  JOBS_WORKER_LOST,
+  JobsError,
+} from "./errors.ts";
 import {
   retryDelay,
   type EnqueueOptions,
@@ -18,14 +24,23 @@ export interface JobsOptions {
   readonly intervalMs?: number;
   /** Base retry delay in milliseconds. Default 50. */
   readonly baseDelayMs?: number;
+  /** Gets every failed attempt of a job and every failure of the worker. Default `console.error`. */
   readonly onError?: (error: unknown) => void;
 }
+
+const MINUTE_MS = 60_000;
+
+/** A worker renews its lease while the job runs, so only a worker that stopped loses the job. */
+const LEASE_MS = 60_000;
 
 interface CronJob {
   readonly expression: string;
   readonly name: string;
   readonly payload: unknown;
-  lastMinute?: string;
+  /** The same in every process, and different for two schedules of one name. */
+  readonly id: string;
+  /** The last minute that was compared with the expression. */
+  checked: number;
 }
 
 /**
@@ -41,6 +56,7 @@ export class Jobs {
   private readonly handlers = new Map<string, JobHandler>();
   private readonly crons: CronJob[] = [];
   private working = false;
+  private stopping = false;
 
   constructor(options: JobsOptions) {
     if (options.driver === undefined || typeof options.driver.put !== "function") {
@@ -58,9 +74,10 @@ export class Jobs {
     this.clock = options.clock ?? systemClock();
     this.intervalMs = intervalMs;
     this.baseDelayMs = baseDelayMs;
-    this.onError = options.onError ?? (() => {});
+    this.onError = options.onError ?? ((error) => console.error(error));
   }
 
+  /** A job can run more than once: a worker that stops before the job ends leaves it to the next. */
   handle(name: string, handler: JobHandler): void {
     if (name.trim() === "") throw new JobsError(JOBS_INVALID, "Job name is required.");
     this.handlers.set(name, handler);
@@ -99,23 +116,47 @@ export class Jobs {
   schedule(expression: string, name: string, payload: unknown): void {
     if (name.trim() === "") throw new JobsError(JOBS_INVALID, "Job name is required.");
     parseCron(expression);
-    this.crons.push({ expression, name, payload });
-  }
-
-  /** Starts the worker. The returned function stops it. Cron does not survive the caller's lifetime. */
-  start(): () => void {
-    return this.clock.every(this.intervalMs, () => {
-      void this.tick().catch((error: unknown) => {
-        this.onError(error);
-      });
+    const json = jsonPayload(payload);
+    const id = createHash("sha256")
+      .update(JSON.stringify([expression, json]))
+      .digest("base64url");
+    this.crons.push({
+      expression,
+      name,
+      payload: json,
+      id,
+      checked: Math.floor(this.clock.now() / MINUTE_MS) - 1,
     });
   }
 
+  /**
+   * Prepares the job storage and starts the worker. The returned function stops the worker and
+   * waits for the running job. Cron does not survive the caller's lifetime.
+   */
+  async start(): Promise<() => Promise<void>> {
+    await this.driver.setup();
+    const ticks = new Set<Promise<unknown>>();
+    const stop = this.clock.every(this.intervalMs, () => {
+      const tick = this.tick()
+        .catch((error: unknown) => {
+          this.onError(error);
+        })
+        .finally(() => ticks.delete(tick));
+      ticks.add(tick);
+    });
+    return async () => {
+      stop();
+      this.stopping = true;
+      await Promise.all(ticks);
+      this.stopping = false;
+    };
+  }
+
   async tick(): Promise<void> {
+    await this.enqueueDueCrons();
     if (this.working) return;
     this.working = true;
     try {
-      await this.enqueueDueCrons();
       for (;;) {
         const ran = await this.runOne();
         if (!ran) break;
@@ -125,43 +166,60 @@ export class Jobs {
     }
   }
 
+  /** A schedule that was due more than once since the last check runs once. */
   private async enqueueDueCrons(): Promise<void> {
-    const now = new Date(this.clock.now());
-    const minute = now.toISOString().slice(0, 16);
+    const now = Math.floor(this.clock.now() / MINUTE_MS);
     for (const cron of this.crons) {
-      if (cron.lastMinute === minute) continue;
-      if (!cronMatches(cron.expression, now)) continue;
-      await this.enqueue(cron.name, cron.payload, {
-        idempotencyKey: `cron:${cron.name}:${minute}`,
-      });
-      cron.lastMinute = minute;
+      let due = now;
+      while (due > cron.checked && !cronMatches(cron.expression, new Date(due * MINUTE_MS)))
+        due -= 1;
+      if (due > cron.checked) {
+        await this.enqueue(cron.name, cron.payload, { idempotencyKey: `cron:${cron.id}:${due}` });
+      }
+      cron.checked = now;
     }
   }
 
   private async runOne(): Promise<boolean> {
-    const job = await this.driver.claim(this.clock.now());
+    if (this.stopping) return false;
+    const now = this.clock.now();
+    const job = await this.driver.claim(now, now + LEASE_MS);
     if (job === undefined) return false;
-    const handler = this.handlers.get(job.name);
-    if (handler === undefined) {
-      await this.fail(job, JOBS_HANDLER_MISSING);
-      return true;
-    }
+    const stopRenewing = this.clock.every(LEASE_MS / 3, () => {
+      this.driver.renew(job, this.clock.now() + LEASE_MS).catch((error: unknown) => {
+        this.onError(error);
+      });
+    });
     try {
+      const handler = this.handlers.get(job.name);
+      if (job.attempts > job.maxAttempts) {
+        throw new JobsError(
+          JOBS_WORKER_LOST,
+          `The worker of job "${job.name}" stopped during its last attempt.`,
+        );
+      }
+      if (handler === undefined) {
+        throw new JobsError(JOBS_HANDLER_MISSING, `Job "${job.name}" has no handler.`);
+      }
       await handler(job.payload);
-      await this.driver.complete(job.id);
+      await this.driver.complete(job);
     } catch (error) {
-      await this.fail(job, error instanceof Error ? error.message : "Job failed.");
+      await this.fail(job, error);
+    } finally {
+      stopRenewing();
     }
     return true;
   }
 
-  private async fail(job: JobRecord, message: string): Promise<void> {
+  private async fail(job: JobRecord, error: unknown): Promise<void> {
+    this.onError(error);
+    const message = error instanceof Error ? error.message : "Job failed.";
     if (job.attempts >= job.maxAttempts) {
-      await this.driver.dead(job.id, message);
+      await this.driver.dead(job, message);
       return;
     }
     await this.driver.reschedule(
-      job.id,
+      job,
       this.clock.now() + retryDelay(job.attempts, this.baseDelayMs),
       message,
     );
