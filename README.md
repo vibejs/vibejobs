@@ -20,6 +20,8 @@ pnpm add @usevibejs/jobs @usevibejs/server
 import { JobsModule, memoryDriver, sqlDriver } from "@usevibejs/jobs";
 
 JobsModule.forRoot({ driver: memoryDriver() });
+// A function runs when the server starts, and can read the environment or inject().
+JobsModule.forRoot(() => ({ driver: sqlDriver(inject(Database).query) }));
 sqlDriver(async (statement, params = []) => {
   const result = await client.query(statement, [...params]);
   return result.rows;

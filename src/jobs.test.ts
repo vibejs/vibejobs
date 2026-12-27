@@ -1,4 +1,4 @@
-import { JsonLogger, Module } from "@usevibejs/server";
+import { JsonLogger, Module, inject, token } from "@usevibejs/server";
 import { VibeFactory } from "@usevibejs/server";
 import { describe, expect, it } from "vitest";
 import type { Clock } from "./clock.ts";
@@ -158,10 +158,30 @@ describe("Jobs", () => {
     const defaults = new Jobs({ driver: memoryDriver() });
     await defaults.enqueue("send", { ok: true });
     expect(new JobsError(JOBS_HANDLER_MISSING, "x").name).toBe("JobsError");
-    expect(() => JobsModule.forRoot({ driver: undefined as never })).toThrow(
+    expect(() => new Jobs({ driver: undefined as never })).toThrow(
       expect.objectContaining({ code: JOBS_INVALID }),
     );
-    expect(() => JobsModule.forRoot({ driver: { put: "no" } as never })).toThrow(/driver/);
+    expect(() => new Jobs({ driver: { put: "no" } as never })).toThrow(/driver/);
+  });
+
+  it("reads the module options when the server starts", async () => {
+    const DRIVER = token<JobDriver>("DRIVER");
+    @Module({ providers: [{ provide: DRIVER, useFactory: memoryDriver }], exports: [DRIVER] })
+    class StorageModule {}
+    let reads = 0;
+    const jobsModule = JobsModule.forRoot(() => {
+      reads += 1;
+      return { driver: inject(DRIVER) };
+    });
+    @Module({ imports: [{ module: StorageModule, global: true }, jobsModule] })
+    class AppModule {}
+    expect(reads).toBe(0);
+    const app = await VibeFactory.create(AppModule, {
+      logger: new JsonLogger({ level: "silent" }),
+    });
+    expect(reads).toBe(1);
+    expect(app.get(JOBS)).toBeInstanceOf(Jobs);
+    await app.close();
   });
 
   it("reports a worker failure to onError and ignores it by default", async () => {
