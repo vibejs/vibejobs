@@ -179,6 +179,19 @@ it.each<[string, () => JobDriver]>([
   expect(await driver.claim(99, 100)).toBeUndefined();
 });
 
+it("prepares the storage when another server creates it at the same moment", async () => {
+  const lost = new Set<string>();
+  const driver = sqlDriver(async (statement) => {
+    if (statement.startsWith("CREATE") && !lost.has(statement)) {
+      lost.add(statement);
+      throw new Error("duplicate key value violates unique constraint");
+    }
+    return [];
+  });
+  await driver.setup();
+  expect(lost.size).toBe(2);
+});
+
 it("maps driver failures and bad rows", async () => {
   let mode = "setup-fail";
   let claimRow = row();
