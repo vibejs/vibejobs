@@ -174,6 +174,14 @@ describe("Jobs", () => {
     expect(() => new Jobs({ driver: { put: "no" } as never })).toThrow(/driver/);
   });
 
+  it("does not start when forRoot() is missing", async () => {
+    @Module({ imports: [JobsModule] })
+    class AppModule {}
+    await expect(
+      VibeFactory.create(AppModule, { logger: new JsonLogger({ level: "silent" }) }),
+    ).rejects.toMatchObject({ code: expect.stringMatching(/9311$/) });
+  });
+
   it("reads the module options when the server starts", async () => {
     const DRIVER = token<JobDriver>("DRIVER");
     @Module({ providers: [{ provide: DRIVER, useFactory: memoryDriver }], exports: [DRIVER] })

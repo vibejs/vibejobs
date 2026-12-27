@@ -33,6 +33,8 @@ class JobsRunner implements OnApplicationBootstrap, OnModuleDestroy {
  */
 @Module({})
 export class JobsModule {
+  static readonly requiresForRoot = true;
+
   /** A function runs when the server starts, so it can read the environment and `inject()`. */
   static forRoot(options: JobsOptions | (() => JobsOptions)): DynamicModule {
     return {

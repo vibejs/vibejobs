@@ -59,7 +59,7 @@
     "vitest": "catalog:"
   },
   "peerDependencies": {
-    "@usevibejs/server": "^0.1.0"
+    "@usevibejs/server": "^0.2.0"
   },
   "engines": {
     "node": "^24.15.0 || >=26"
