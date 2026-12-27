@@ -59,6 +59,9 @@ export class Jobs {
   private stopping = false;
 
   constructor(options: JobsOptions) {
+    if (options.driver === undefined || typeof options.driver.put !== "function") {
+      throw new JobsError(JOBS_INVALID, "A job driver is required.");
+    }
     const intervalMs = options.intervalMs ?? 1000;
     const baseDelayMs = options.baseDelayMs ?? 50;
     if (!Number.isInteger(intervalMs) || intervalMs < 1) {

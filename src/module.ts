@@ -8,7 +8,6 @@ import {
   type OnModuleDestroy,
   type Token,
 } from "@usevibejs/server";
-import { JOBS_INVALID, JobsError } from "./errors.ts";
 import { Jobs, type JobsOptions } from "./jobs.ts";
 
 /** Inject this to enqueue work and register handlers. */
@@ -34,14 +33,18 @@ class JobsRunner implements OnApplicationBootstrap, OnModuleDestroy {
  */
 @Module({})
 export class JobsModule {
-  static forRoot(options: JobsOptions): DynamicModule {
-    if (options.driver === undefined || typeof options.driver.put !== "function") {
-      throw new JobsError(JOBS_INVALID, "A job driver is required.");
-    }
+  /** A function runs when the server starts, so it can read the environment and `inject()`. */
+  static forRoot(options: JobsOptions | (() => JobsOptions)): DynamicModule {
     return {
       module: JobsModule,
       global: true,
-      providers: [JobsRunner, { provide: JOBS, useValue: new Jobs(options) }],
+      providers: [
+        JobsRunner,
+        {
+          provide: JOBS,
+          useFactory: () => new Jobs(typeof options === "function" ? options() : options),
+        },
+      ],
       exports: [JOBS],
     };
   }
