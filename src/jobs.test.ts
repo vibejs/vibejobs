@@ -1,26 +1,32 @@
 import { JsonLogger, Module } from "@usevibejs/server";
 import { VibeFactory } from "@usevibejs/server";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { Clock } from "./clock.ts";
-import { JOBS_HANDLER_MISSING, JOBS_INVALID, JOBS_INVALID_PAYLOAD, JobsError } from "./errors.ts";
+import {
+  JOBS_HANDLER_MISSING,
+  JOBS_INVALID,
+  JOBS_INVALID_PAYLOAD,
+  JOBS_WORKER_LOST,
+  JobsError,
+} from "./errors.ts";
 import { Jobs } from "./jobs.ts";
 import { memoryDriver } from "./memory.ts";
 import { JOBS, JobsModule } from "./module.ts";
 import { retryDelay, type JobDriver } from "./index.ts";
 
 function clock(start = Date.UTC(2024, 0, 1, 8, 30)): Clock & { at: number; fire: () => void } {
-  let fn: (() => void) | undefined;
+  const timers = new Set<() => void>();
   const state = {
     at: start,
     now: () => state.at,
     every(_ms: number, callback: () => void) {
-      fn = callback;
+      timers.add(callback);
       return () => {
-        fn = undefined;
+        timers.delete(callback);
       };
     },
     fire() {
-      fn?.();
+      for (const timer of [...timers]) timer();
     },
   };
   return state;
@@ -35,10 +41,12 @@ function jobs(
     clock: time,
     intervalMs: 25,
     baseDelayMs: options.baseDelayMs ?? 0,
-    onError: options.onError,
+    onError: options.onError ?? (() => {}),
   });
   return { runner, time };
 }
+
+const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 describe("Jobs", () => {
   it("runs due work, deduplicates a key, and retries until the job is dead", async () => {
@@ -94,7 +102,6 @@ describe("Jobs", () => {
     });
     queue.schedule("* * * * *", "beat", { ok: true });
     queue.schedule("0 0 1 1 0", "beat", { ok: false });
-    const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
     time.fire();
     await flush();
     expect(runs).toBe(1);
@@ -146,6 +153,9 @@ describe("Jobs", () => {
     expect(() => runner.schedule("nope * * * *", "  ", {})).toThrow(
       expect.objectContaining({ code: JOBS_INVALID }),
     );
+    expect(() => runner.schedule("* * * * *", "send", undefined)).toThrow(
+      expect.objectContaining({ code: JOBS_INVALID_PAYLOAD }),
+    );
     expect(() => new Jobs({ driver: memoryDriver(), intervalMs: 0 })).toThrow(
       expect.objectContaining({ code: JOBS_INVALID }),
     );
@@ -164,30 +174,179 @@ describe("Jobs", () => {
     expect(() => JobsModule.forRoot({ driver: { put: "no" } as never })).toThrow(/driver/);
   });
 
-  it("reports a worker failure to onError and ignores it by default", async () => {
+  it("reports a worker failure to onError, or to the console by default", async () => {
     const errors: unknown[] = [];
     const broken: JobDriver = {
-      async setup() {},
-      async put(job) {
-        return job;
-      },
+      ...memoryDriver(),
       async claim() {
         throw new Error("claim");
       },
-      async complete() {},
-      async reschedule() {},
-      async dead() {},
     };
     const custom = jobs({ driver: broken, onError: (error) => errors.push(error) });
-    const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
-    custom.runner.start();
+    await custom.runner.start();
     custom.time.fire();
     await flush();
     expect(errors).toEqual([expect.objectContaining({ message: "claim" })]);
-    const quiet = jobs({ driver: broken });
-    quiet.runner.start();
-    quiet.time.fire();
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    const time = clock();
+    await new Jobs({ driver: broken, clock: time }).start();
+    time.fire();
     await flush();
+    expect(log).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ message: "claim" }));
+    log.mockRestore();
+  });
+
+  it("reports a job without a handler at every attempt", async () => {
+    const errors: unknown[] = [];
+    const { runner } = jobs({ onError: (error) => errors.push(error) });
+    await runner.enqueue("sned", {}, { maxAttempts: 2 });
+    await runner.tick();
+    const missing = expect.objectContaining({
+      code: JOBS_HANDLER_MISSING,
+      message: 'Job "sned" has no handler.',
+    });
+    expect(errors).toEqual([missing, missing]);
+  });
+
+  it("holds a long job, and gives it up when its worker is lost during the last attempt", async () => {
+    const driver = memoryDriver();
+    const time = clock();
+    const errors: unknown[] = [];
+    const worker = () => new Jobs({ driver, clock: time, onError: (error) => errors.push(error) });
+    const ran: string[] = [];
+    const long = worker();
+    long.handle("send", () => {
+      ran.push("long");
+      return new Promise(() => {});
+    });
+    await long.enqueue("send", {}, { maxAttempts: 1 });
+    void long.tick();
+    await flush();
+    const other = worker();
+    other.handle("send", () => void ran.push("other"));
+    for (let i = 0; i < 6; i += 1) {
+      time.at += 20_000;
+      time.fire();
+      await other.tick();
+    }
+    expect(ran).toEqual(["long"]);
+    time.at += 60_000;
+    await other.tick();
+    expect(ran).toEqual(["long"]);
+    expect(errors).toEqual([expect.objectContaining({ code: JOBS_WORKER_LOST })]);
+    time.at += 60_000;
+    await other.tick();
     expect(errors).toHaveLength(1);
+  });
+
+  it("reports a lease that it cannot renew", async () => {
+    const errors: unknown[] = [];
+    const driver: JobDriver = {
+      ...memoryDriver(),
+      async renew() {
+        throw new Error("renew");
+      },
+    };
+    const { runner, time } = jobs({ driver, onError: (error) => errors.push(error) });
+    const work = Promise.withResolvers<void>();
+    runner.handle("send", () => work.promise);
+    await runner.enqueue("send", {});
+    const tick = runner.tick();
+    await flush();
+    time.fire();
+    work.resolve();
+    await tick;
+    expect(errors).toEqual([expect.objectContaining({ message: "renew" })]);
+  });
+
+  it("enqueues cron work while a job runs, and once for the minutes that it could not check", async () => {
+    const { runner, time } = jobs();
+    let beats = 0;
+    const work = Promise.withResolvers<void>();
+    runner.handle("beat", () => void (beats += 1));
+    runner.handle("long", () => work.promise);
+    await runner.enqueue("long", {});
+    const long = runner.tick();
+    await flush();
+    runner.schedule("31 8 * * *", "beat", {});
+    time.at += 60_000;
+    await runner.tick();
+    time.at += 60_000;
+    await runner.tick();
+    expect(beats).toBe(0);
+    work.resolve();
+    await long;
+    expect(beats).toBe(1);
+
+    runner.schedule("*/2 * * * *", "beat", {});
+    await runner.tick();
+    expect(beats).toBe(2);
+    time.at += 5 * 60_000;
+    await runner.tick();
+    expect(beats).toBe(3);
+  });
+
+  it("enqueues cron work later when the storage failed in its minute", async () => {
+    const driver = memoryDriver();
+    let offline = true;
+    const { runner, time } = jobs({
+      driver: {
+        ...driver,
+        async put(job) {
+          if (offline) throw new Error("offline");
+          return driver.put(job);
+        },
+      },
+    });
+    let beats = 0;
+    runner.handle("beat", () => void (beats += 1));
+    runner.schedule("30 8 * * *", "beat", {});
+    await expect(runner.tick()).rejects.toThrow("offline");
+    offline = false;
+    time.at += 60_000;
+    await runner.tick();
+    await runner.tick();
+    expect(beats).toBe(1);
+  });
+
+  it("finishes the running job on shutdown and starts no other", async () => {
+    const time = clock();
+    @Module({ imports: [JobsModule.forRoot({ driver: memoryDriver(), clock: time })] })
+    class AppModule {}
+    const app = await VibeFactory.create(AppModule, {
+      logger: new JsonLogger({ level: "silent" }),
+    });
+    const queue = app.get(JOBS);
+    const work = Promise.withResolvers<void>();
+    const steps: string[] = [];
+    queue.handle("send", async () => {
+      steps.push("started");
+      await work.promise;
+      steps.push("finished");
+    });
+    await queue.enqueue("send", {});
+    await queue.enqueue("send", {});
+    time.fire();
+    await flush();
+    const closed = app.close().then(() => steps.push("closed"));
+    await flush();
+    expect(steps).toEqual(["started"]);
+    work.resolve();
+    await closed;
+    expect(steps).toEqual(["started", "finished", "closed"]);
+  });
+
+  it("does not start the server when the job storage cannot be prepared", async () => {
+    const driver: JobDriver = {
+      ...memoryDriver(),
+      async setup() {
+        throw new Error("no storage");
+      },
+    };
+    @Module({ imports: [JobsModule.forRoot({ driver })] })
+    class AppModule {}
+    await expect(
+      VibeFactory.create(AppModule, { logger: new JsonLogger({ level: "silent" }) }),
+    ).rejects.toThrow("no storage");
   });
 });

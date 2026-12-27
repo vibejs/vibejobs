@@ -20,24 +20,25 @@ const TABLE = `CREATE TABLE IF NOT EXISTS vibe_jobs (
 )`;
 
 const INDEX = `CREATE UNIQUE INDEX IF NOT EXISTS vibe_jobs_idempotency_key
-  ON vibe_jobs (idempotency_key) WHERE idempotency_key IS NOT NULL`;
+  ON vibe_jobs (name, idempotency_key) WHERE idempotency_key IS NOT NULL`;
 
 const INSERT = `INSERT INTO vibe_jobs
   (id, name, payload, idempotency_key, attempts, max_attempts, run_at, status, last_error)
   VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`;
 
-const SELECT_KEY = `SELECT * FROM vibe_jobs WHERE idempotency_key = $1`;
+const SELECT_KEY = `SELECT * FROM vibe_jobs WHERE name = $1 AND idempotency_key = $2`;
 
-// SKIP LOCKED lets concurrent workers pass over a row another worker is claiming, and the outer
-// status check stops a second worker from claiming a row that was claimed after its subquery ran.
-const CLAIM = `UPDATE vibe_jobs
-  SET status = 'running', attempts = attempts + 1
-  WHERE status = 'pending' AND id = (
+const DUE = `status IN ('pending', 'running') AND run_at <= $1`;
+
+// The outer check stops a second worker from claiming a row that was claimed after its subquery ran.
+const claimStatement = (lock: string): string => `UPDATE vibe_jobs
+  SET status = 'running', attempts = attempts + 1, run_at = $2
+  WHERE ${DUE} AND id = (
     SELECT id FROM vibe_jobs
-    WHERE status = 'pending' AND run_at <= $1
+    WHERE ${DUE}
     ORDER BY run_at, id
     LIMIT 1
-    FOR UPDATE SKIP LOCKED
+    ${lock}
   )
   RETURNING *`;
 
@@ -47,12 +48,22 @@ const CLAIM = `UPDATE vibe_jobs
  */
 export function sqlDriver(query: QueryFn): JobDriver {
   let ready: Promise<void> | undefined;
+  let claim: string;
+
+  /** Claims nothing: no row is due at NULL. It fails when the database cannot run the statement. */
+  async function tryClaim(lock: string): Promise<void> {
+    claim = claimStatement(lock);
+    await query(claim, [null, null]);
+  }
 
   async function setup(): Promise<void> {
     if (ready === undefined) {
       ready = (async () => {
         await query(TABLE);
         await query(INDEX);
+        // SKIP LOCKED lets workers pass over a row that another worker is claiming. SQLite does not
+        // know it and does not need it, because it runs one writing statement at a time.
+        await tryClaim("FOR UPDATE SKIP LOCKED").catch(() => tryClaim(""));
       })().catch((error: unknown) => {
         ready = undefined;
         throw new JobsError(JOBS_QUERY_FAILED, "Job storage setup failed.", { cause: error });
@@ -72,12 +83,21 @@ export function sqlDriver(query: QueryFn): JobDriver {
     }
   }
 
+  /** Changes a job unless another worker has claimed it since. */
+  async function update(job: JobRecord, changes: string, ...values: unknown[]): Promise<void> {
+    await setup();
+    await rows(
+      `UPDATE vibe_jobs SET ${changes} WHERE id = $1 AND attempts = $2 AND status = 'running'`,
+      [job.id, job.attempts, ...values],
+    );
+  }
+
   return {
     setup,
     async put(job) {
       await setup();
       if (job.idempotencyKey !== undefined) {
-        const found = (await rows(SELECT_KEY, [job.idempotencyKey]))[0];
+        const found = (await rows(SELECT_KEY, [job.name, job.idempotencyKey]))[0];
         if (found !== undefined) return mapRow(found);
       }
       try {
@@ -94,37 +114,24 @@ export function sqlDriver(query: QueryFn): JobDriver {
         ]);
       } catch (error) {
         if (job.idempotencyKey !== undefined && uniqueViolation(error)) {
-          const found = (await rows(SELECT_KEY, [job.idempotencyKey]))[0];
+          const found = (await rows(SELECT_KEY, [job.name, job.idempotencyKey]))[0];
           if (found !== undefined) return mapRow(found);
         }
         throw new JobsError(JOBS_QUERY_FAILED, "Job insert failed.", { cause: error });
       }
       return job;
     },
-    async claim(now) {
+    async claim(now, leaseUntil) {
       await setup();
-      const found = (await rows(CLAIM, [now]))[0];
+      const found = (await rows(claim, [now, leaseUntil]))[0];
       if (found === undefined) return undefined;
       return mapRow(found);
     },
-    async complete(id) {
-      await setup();
-      await rows(`UPDATE vibe_jobs SET status = 'done', last_error = NULL WHERE id = $1`, [id]);
-    },
-    async reschedule(id, runAt, lastError) {
-      await setup();
-      await rows(
-        `UPDATE vibe_jobs SET status = 'pending', run_at = $2, last_error = $3 WHERE id = $1`,
-        [id, runAt, lastError],
-      );
-    },
-    async dead(id, lastError) {
-      await setup();
-      await rows(`UPDATE vibe_jobs SET status = 'dead', last_error = $2 WHERE id = $1`, [
-        id,
-        lastError,
-      ]);
-    },
+    renew: (job, leaseUntil) => update(job, "run_at = $3", leaseUntil),
+    complete: (job) => update(job, "status = 'done', last_error = NULL"),
+    reschedule: (job, runAt, lastError) =>
+      update(job, "status = 'pending', run_at = $3, last_error = $4", runAt, lastError),
+    dead: (job, lastError) => update(job, "status = 'dead', last_error = $3", lastError),
   };
 }
 
